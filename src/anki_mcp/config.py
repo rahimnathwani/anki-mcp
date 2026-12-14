@@ -24,8 +24,8 @@ class Settings:
     sync_endpoint: str | None = None  # None means AnkiWeb; set for a self-hosted or test sync server
     host: str = "127.0.0.1"
     port: int = 8840
-    read_max_age: float = 60.0  # a read syncs first when the last sync is older than this
-    write_max_age: float = 10.0  # likewise before a write; every write syncs right after too
+    read_max_age: float = 300.0  # a read syncs first when the last sync is older than this
+    write_max_age: float = 60.0  # likewise before a write; every write syncs right after too
     retry_interval: float = 120.0  # how often unsynced changes are pushed again and idle collections closed
     idle_close: float = 900.0  # a user's collection is closed after this long unused (reopened on demand)
     redirect_hosts: tuple[str, ...] = field(default=("claude.ai", "claude.com", "localhost", "127.0.0.1"))
@@ -44,8 +44,8 @@ class Settings:
             sync_endpoint=_env("ANKI_SYNC_ENDPOINT") or None,
             host=_env("HOST", "127.0.0.1"),
             port=int(_env("PORT", "8840")),
-            read_max_age=float(_env("READ_SYNC_MAX_AGE", "60")),
-            write_max_age=float(_env("WRITE_SYNC_MAX_AGE", "10")),
+            read_max_age=float(_env("READ_SYNC_MAX_AGE", "300")),
+            write_max_age=float(_env("WRITE_SYNC_MAX_AGE", "60")),
             idle_close=float(_env("IDLE_CLOSE_SECONDS", "900")),
             redirect_hosts=tuple(
                 h.strip()

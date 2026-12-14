@@ -26,8 +26,8 @@ graph TB
 | When | What happens |
 |---|---|
 | **First start** | Downloads the whole collection from AnkiWeb (full download, no media) |
-| **Read tool** | Syncs first if the last sync is over 60 s old; if AnkiWeb is unreachable, answers from the local copy and says so |
-| **Write tool** | Syncs first (over 10 s old), makes the change, syncs again. Refuses to write if the first sync fails |
+| **Read tool** | Syncs first if the last sync is over 5 minutes old; if AnkiWeb is unreachable, answers from the local copy and says so |
+| **Write tool** | Syncs first (if over 60 s old), makes the change, always syncs again. Refuses to write if the first sync fails |
 | **Sync after a write fails** | Change kept locally, retried every 2 minutes and on shutdown |
 | **Both sides changed** | Normal Anki merge, per note and card (last edit wins on the same note) |
 | **AnkiWeb asks for a full sync** (you changed a note type elsewhere) | AnkiWeb wins: the local copy is replaced. Unsynced local changes would be lost, which needs a failed push *and* a note-type change elsewhere |
