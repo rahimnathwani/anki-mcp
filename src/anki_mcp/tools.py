@@ -13,9 +13,11 @@ from anki.notes import Note
 from anki.scheduler_pb2 import CardAnswer
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_access_token
 from pydantic import BaseModel, Field
 
-from .store import AnkiStore, SyncProblem, SyncReport
+from .store import LoginLost, SyncProblem, SyncReport
+from .users import Users
 
 READ = {"readOnlyHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
@@ -127,32 +129,48 @@ def _stale_note(report: SyncReport) -> dict[str, Any]:
 # ---- tools ----------------------------------------------------------------------------------------------------------
 
 
-def register(mcp: FastMCP, store: AnkiStore) -> None:
-    async def read(fn):
+def current_user() -> str:
+    """The signed-in user of this request, from the access token."""
+    token = get_access_token()
+    if token is None or not token.subject:
+        raise ToolError("not signed in")
+    return token.subject
+
+
+RECONNECT = "Disconnect and reconnect the Anki connector in Claude's settings to sign in again."
+
+
+def register(mcp: FastMCP, users: Users) -> None:
+    async def run(op):
         try:
-            result, report = await store.read(fn)
+            return await users.run(current_user(), op)
+        except LoginLost as e:
+            raise ToolError(f"{e}. {RECONNECT}") from e
         except SyncProblem as e:
             raise ToolError(str(e)) from e
+
+    async def read(fn):
+        result, report = await run(lambda store: store.read(fn))
         return result | _stale_note(report) if isinstance(result, dict) else result
 
     async def write(fn):
-        try:
-            result, report = await store.write(fn)
-        except SyncProblem as e:
-            raise ToolError(str(e)) from e
+        result, report = await run(lambda store: store.write(fn))
         return result | _sync_note(report)
 
     @mcp.tool(annotations=READ)
     async def sync() -> dict:
         """Sync with AnkiWeb now and report the result. Other tools already sync on their own; use this after
         changing cards on another device, or to check the connection."""
-        report = await store.sync()
+        user = current_user()
+        report = await run(lambda store: store.sync())
+        if report.login_lost:
+            raise ToolError(f"{report.detail}. {RECONNECT}")
         return {
             "ok": report.ok,
             "action": report.action,
             "detail": report.detail or None,
             "ankiweb_message": report.server_message or None,
-        } | store.status()
+        } | users.store(user).status()
 
     @mcp.tool(annotations=READ)
     async def list_decks() -> dict:
@@ -258,7 +276,8 @@ def register(mcp: FastMCP, store: AnkiStore) -> None:
 
     @mcp.tool(annotations=READ)
     async def collection_stats() -> dict:
-        """Totals for the collection and what was studied today."""
+        """Totals for the collection, what was studied today, and the sync status."""
+        user = current_user()
 
         def fn(col: Collection) -> dict:
             tree = col.sched.deck_due_tree()
@@ -268,9 +287,9 @@ def register(mcp: FastMCP, store: AnkiStore) -> None:
                 "due_today": {"new": tree.new_count, "learning": tree.learn_count, "review": tree.review_count},
                 "suspended": len(col.find_cards("is:suspended")),
                 "studied_today": re.sub(r"<[^>]+>", " ", col.studied_today()).strip(),
-            } | store.status()
+            }
 
-        return await read(fn)
+        return await read(fn) | users.store(user).status()
 
     @mcp.tool(annotations=READ)
     async def get_due_cards(

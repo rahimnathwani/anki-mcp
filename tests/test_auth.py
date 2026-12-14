@@ -1,19 +1,17 @@
-"""The OAuth flow claude.ai goes through: register, authorize, password page, token, MCP call."""
+"""Signing in with AnkiWeb accounts, the allowlist, and keeping users apart."""
 
 from __future__ import annotations
 
-import base64
-import contextlib
-import hashlib
-import secrets
 from urllib.parse import parse_qs, urlparse
 
-import httpx
+import pytest
+from fastmcp.exceptions import ToolError
 
-from anki_mcp.auth import PasswordOAuthProvider
-from anki_mcp.server import build
+from anki_mcp.auth import AnkiWebOAuthProvider
 
-CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+from .conftest import call, serving
+
+ALICE, BOB, CAROL = "alice@example.com", "bob@example.com", "carol@example.com"
 INIT = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -23,103 +21,122 @@ INIT = {
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
 
-@contextlib.asynccontextmanager
-async def serving(settings):
-    mcp, _ = build(settings)
-    app = mcp.http_app(path="/mcp")
-    transport = httpx.ASGITransport(app)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=transport, base_url="https://anki.test") as c,
-    ):
-        yield c
+@pytest.fixture(autouse=True)
+def no_delay(monkeypatch):
+    monkeypatch.setattr("anki_mcp.auth.FAIL_DELAY", 0)
 
 
-async def sign_in(http: httpx.AsyncClient, password: str) -> httpx.Response:
-    reg = await http.post(
-        "/register", json={"redirect_uris": [CALLBACK], "client_name": "Claude", "token_endpoint_auth_method": "none"}
-    )
-    assert reg.status_code == 201, reg.text
-    client_id = reg.json()["client_id"]
-    verifier = secrets.token_urlsafe(48)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    auth = await http.get(
-        "/authorize",
-        params={
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": CALLBACK,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "state": "xyz",
-        },
-    )
-    assert auth.status_code == 302
-    login_url = urlparse(auth.headers["location"])
-    assert login_url.path == "/login"
-    request_id = parse_qs(login_url.query)["request"][0]
-    page = await http.get("/login", params={"request": request_id})
-    assert "Claude" in page.text and "claude.ai" in page.text
-    done = await http.post("/login", data={"request": request_id, "password": password})
-    done.client_id, done.verifier = client_id, verifier  # type: ignore[attr-defined]
-    return done
-
-
-async def test_full_flow(settings, phone):
-    async with serving(settings) as http:
-        done = await sign_in(http, settings.login_password)
-        assert done.status_code == 302
+async def test_sign_in_and_token(settings, phone):
+    async with serving(settings) as server:
+        done = await server.sign_in(ALICE)
         back = urlparse(done.headers["location"])
-        assert back.hostname == "claude.ai"
-        q = parse_qs(back.query)
-        assert q["state"] == ["xyz"]
-        tok = await http.post(
-            "/token",
-            data={
-                "grant_type": "authorization_code",
-                "code": q["code"][0],
-                "redirect_uri": CALLBACK,
-                "client_id": done.client_id,
-                "code_verifier": done.verifier,
-            },
-        )
-        assert tok.status_code == 200, tok.text
-        access = tok.json()["access_token"]
+        assert back.hostname == "claude.ai" and parse_qs(back.query)["state"] == ["xyz"]
+        tokens = await server.tokens(ALICE)
+        access = tokens["access_token"]
+        assert (await server.http.post("/mcp", json=INIT, headers=MCP_HEADERS)).status_code == 401
+        auth = {"Authorization": f"Bearer {access}"}
+        assert (await server.http.post("/mcp", json=INIT, headers=MCP_HEADERS | auth)).status_code == 200
 
-        assert (await http.post("/mcp", json=INIT, headers=MCP_HEADERS)).status_code == 401
-        ok = await http.post("/mcp", json=INIT, headers=MCP_HEADERS | {"Authorization": f"Bearer {access}"})
-        assert ok.status_code == 200, ok.text
-
-        # Tokens survive a restart.
-        again = PasswordOAuthProvider(
+        # Tokens survive a restart; the password was never written anywhere.
+        again = AnkiWebOAuthProvider(
             base_url="https://anki.test",
-            password="x" * 16,
+            users=server.users,
             state_path=settings.data_dir / "oauth.json",
             redirect_hosts=("claude.ai",),
         )
-        assert await again.verify_token(access) is not None
+        assert (await again.verify_token(access)).subject == ALICE
+        for f in settings.data_dir.rglob("*"):
+            if f.is_file() and f.suffix in (".json", ".tmp"):
+                assert "alice-pw" not in f.read_text()
 
 
-async def test_wrong_password(settings, phone, monkeypatch):
-    async with serving(settings) as http:
-        monkeypatch.setattr("anki_mcp.auth.asyncio.sleep", _no_sleep)
-        done = await sign_in(http, "wrong password!!")
+async def test_users_are_kept_apart(settings, phone, bob_phone):
+    async with serving(settings) as server, server.as_user(ALICE) as alice, server.as_user(BOB) as bob:
+        alice_decks = {d["name"] for d in (await call(alice, "list_decks"))["decks"]}
+        bob_decks = {d["name"] for d in (await call(bob, "list_decks"))["decks"]}
+        assert "Spanish" in alice_decks and "French" not in alice_decks
+        assert "French" in bob_decks and "Spanish" not in bob_decks
+
+        await call(bob, "add_notes", deck="French", note_type="Basic", notes=[{"fields": {"Front": "chat"}}])
+        bob_phone.sync()
+        phone.sync()
+        assert len(bob_phone.col.find_notes("front:chat")) == 1
+        assert phone.col.find_notes("front:chat") == []
+        assert (await call(alice, "search_notes", query="front:chat"))["total"] == 0
+
+
+async def test_wrong_password_keeps_the_old_login(settings, phone):
+    async with serving(settings) as server, server.as_user(ALICE) as alice:
+        await call(alice, "list_decks")
+        key_file = server.users.folder(ALICE) / "sync.json"
+        before = key_file.read_text()
+
+        done = await server.sign_in(ALICE, password="wrong")
+        assert done.status_code == 401 and "Wrong email or password" in done.text
+        assert key_file.read_text() == before
+        assert (await call(alice, "sync"))["ok"] is True  # the existing connection keeps working
+
+
+async def test_not_allowed_never_reaches_ankiweb(settings, phone, monkeypatch):
+    async with serving(settings) as server:
+        calls = []
+        monkeypatch.setattr(server.users, "_ankiweb_login", lambda *a: calls.append(a))
+        done = await server.sign_in(CAROL)  # a real account with the right password, but not on the list
         assert done.status_code == 401
-        assert "Wrong password" in done.text
+        assert calls == []
+        users_dir = settings.data_dir / "users"
+        assert not users_dir.exists() or not any(users_dir.iterdir())
 
 
-async def test_foreign_redirect_refused(settings, phone):
-    async with serving(settings) as http:
-        reg = await http.post(
+async def test_lockout_after_repeated_failures(settings, phone):
+    async with serving(settings) as server:
+        for _ in range(5):
+            assert (await server.sign_in(ALICE, password="wrong")).status_code == 401
+        assert (await server.sign_in(ALICE)).status_code == 429  # even the right password, until the window passes
+
+
+async def test_removed_user_is_cut_off(settings, phone):
+    async with serving(settings) as server, server.as_user(ALICE) as alice:
+        await call(alice, "list_decks")
+        tokens = await server.tokens(ALICE)
+        object.__setattr__(server.users.s, "allowed_users", frozenset({BOB}))
+        assert await server.auth.verify_token(tokens["access_token"]) is None
+        refresh = await server.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens["refresh_token"],
+                "client_id": tokens["client_id"],
+            },
+        )
+        assert refresh.status_code in (400, 401)
+        assert "access_token" not in refresh.json()
+
+
+async def test_rejected_sync_key_signs_the_user_out(settings, phone):
+    async with serving(settings) as server, server.as_user(ALICE) as alice:
+        await call(alice, "list_decks")
+        tokens = await server.tokens(ALICE)
+        key_file = server.users.folder(ALICE) / "sync.json"
+        key_file.write_text(key_file.read_text().replace('"hkey": "', '"hkey": "broken'))
+        with pytest.raises(ToolError, match="reconnect"):
+            await call(alice, "sync")
+        assert not key_file.exists()
+        assert await server.auth.verify_token(tokens["access_token"]) is None
+
+        # Signing in again restores access, and the collection is still there.
+        async with server.as_user(ALICE) as again:
+            assert (await call(again, "search_notes", query="front:hola"))["total"] == 1
+
+
+async def test_foreign_redirect_refused(settings, sync_server):
+    async with serving(settings) as server:
+        reg = await server.http.post(
             "/register", json={"redirect_uris": ["https://evil.example/cb"], "token_endpoint_auth_method": "none"}
         )
         assert reg.status_code == 400
 
 
-async def test_healthz_is_open(settings, phone):
-    async with serving(settings) as http:
-        assert (await http.get("/healthz")).json() == {"ok": True}
-
-
-async def _no_sleep(_s):
-    return None
+async def test_healthz_is_open(settings, sync_server):
+    async with serving(settings) as server:
+        assert (await server.http.get("/healthz")).json() == {"ok": True}

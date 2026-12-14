@@ -16,5 +16,5 @@ services:
       PORT: ${PORT:-8840}
       DATA_DIR: /data
     volumes:
-      - ${ANKI_MCP_DATA:-/srv/anki-mcp/data}:/data  # collection.anki2, sync key, OAuth clients and tokens
+      - ${ANKI_MCP_DATA:-/srv/anki-mcp/data}:/data  # per-user collections and sync keys, OAuth clients and tokens
     stop_grace_period: 30s  # time for a last sync of unsynced changes on shutdown

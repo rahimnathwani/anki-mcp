@@ -1,13 +1,16 @@
-"""The collection on disk and its syncing with AnkiWeb.
+"""One user's collection on disk and its syncing with AnkiWeb.
 
-Every touch of the collection runs on one worker thread, so the Rust backend never sees two callers at once and
-reads, writes and syncs happen in the order they were asked for. A read syncs first when the last sync is older than
-`read_max_age`; a write syncs first (younger limit) and always right after. A write whose sync afterwards fails is
-kept locally and pushed again by `retry_pending`.
+Every touch of a collection runs on that user's one worker thread, so the Rust backend never sees two callers at once
+and reads, writes and syncs happen in the order they were asked for. A read syncs first when the last sync is older
+than `read_max_age`; a write syncs first (younger limit) and always right after. A write whose sync afterwards fails
+is kept locally and pushed again by `retry_pending`.
 
 Full syncs: a fresh collection downloads from AnkiWeb. When AnkiWeb asks for a one-way full sync, AnkiWeb wins and
-this copy is replaced: your own devices are the source of truth, and nothing here changes note types, so a full sync
-only ever comes from elsewhere. A full upload (AnkiWeb empty, this copy not) is refused rather than overwriting.
+this copy is replaced: the user's own devices are the source of truth, and nothing here changes note types, so a full
+sync only ever comes from elsewhere. A full upload (AnkiWeb empty, this copy not) is refused rather than overwriting.
+
+The sync key comes from the user's sign-in (users.py); no password is kept. When AnkiWeb rejects the key (the user
+changed their password), it is deleted and LoginLost raised, so the user is sent to sign in again.
 """
 
 from __future__ import annotations
@@ -20,10 +23,11 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeVar
 
 from anki.collection import Collection
-from anki.errors import SyncError, SyncErrorKind
+from anki.errors import BackendError, SyncError, SyncErrorKind
 from anki.sync_pb2 import SyncAuth, SyncCollectionResponse
 
 from .config import Settings
@@ -31,10 +35,19 @@ from .config import Settings
 log = logging.getLogger("anki_mcp.store")
 T = TypeVar("T")
 Changes = SyncCollectionResponse.ChangesRequired
+RETRY_DELAYS = (2.0, 5.0)  # seconds before the second and third tries of a failed sync
 
 
 class SyncProblem(Exception):
     """A sync that failed in a way the caller should hear about."""
+
+
+class Transient(SyncProblem):
+    """AnkiWeb busy with another sync of the account, or the like: worth trying again shortly."""
+
+
+class LoginLost(SyncProblem):
+    """AnkiWeb no longer accepts this user's sync key, or there is none: they must sign in again."""
 
 
 @dataclass
@@ -43,24 +56,28 @@ class SyncReport:
     action: str  # "skipped", "no changes", "merged", "full download", "failed"
     detail: str = ""
     server_message: str = ""
+    login_lost: bool = False
 
 
 class AnkiStore:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, user: str, folder: Path) -> None:
         self.s = settings
-        self.s.data_dir.mkdir(parents=True, exist_ok=True)
-        self._path = self.s.data_dir / "collection.anki2"
-        self._auth_path = self.s.data_dir / "sync.json"
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="anki")
+        self.user = user
+        folder.mkdir(parents=True, exist_ok=True)
+        self._path = folder / "collection.anki2"
+        self._auth_path = folder / "sync.json"
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"anki-{folder.name[:8]}")
         self._col: Collection | None = None
         self._last_sync = 0.0  # monotonic time of the last successful sync
         self._last_sync_wall = 0.0
+        self.last_used = time.monotonic()
         self.pending = False  # local changes not yet on AnkiWeb
         self.last_error = ""
 
-    # ---- the worker thread -------------------------------------------------------------------------------------
+    # ---- called from the event loop -------------------------------------------------------------------------------
 
     async def _call(self, fn: Callable[[], T]) -> T:
+        self.last_used = time.monotonic()
         return await asyncio.get_running_loop().run_in_executor(self._pool, fn)
 
     async def read(self, fn: Callable[[Collection], T]) -> tuple[T, SyncReport]:
@@ -77,7 +94,12 @@ class AnkiStore:
 
         def job() -> tuple[T, SyncReport]:
             self._maybe_sync(self.s.write_max_age, required=True)
-            result = fn(self._open())
+            col = self._open()
+            result = fn(col)
+            # Sync decides "no changes" when the collection's modified time isn't past the last sync. A change made
+            # in the same millisecond as the sync before it, or while AnkiWeb's clock is ahead of ours, would then
+            # wait for some later change to be pushed. Make sure it counts as modified.
+            col.db.execute("update col set mod = ls + 1 where mod <= ls")
             self.pending = True
             return result, self._sync_now()
 
@@ -86,15 +108,27 @@ class AnkiStore:
     async def sync(self) -> SyncReport:
         return await self._call(self._sync_now)
 
-    async def retry_pending(self) -> None:
-        if self.pending:
-            report = await self.sync()
-            log.info("retried pending sync: %s %s", report.action, report.detail)
+    async def save_key(self, auth: SyncAuth) -> None:
+        """Store the sync key from a fresh sign-in (replacing any old one)."""
+
+        def job() -> None:
+            if self.s.sync_endpoint and not auth.endpoint:
+                auth.endpoint = self.s.sync_endpoint
+            self._save_auth(auth)
+            self.last_error = ""
+
+        await self._call(job)
+
+    async def retry_pending(self) -> SyncReport | None:
+        return await self.sync() if self.pending and self._auth_path.exists() else None
+
+    def idle(self, now: float) -> bool:
+        return not self.pending and now - self.last_used > self.s.idle_close
 
     async def close(self) -> None:
         def job() -> None:
             if self._col:
-                if self.pending:
+                if self.pending and self._auth_path.exists():
                     self._sync_now()
                 self._col.close()
                 self._col = None
@@ -103,15 +137,15 @@ class AnkiStore:
         self._pool.shutdown(wait=True)
 
     def status(self) -> dict:
+        last = self._last_sync_wall
         return {
-            "last_sync": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._last_sync_wall))
-            if self._last_sync_wall
-            else None,
+            "user": self.user,
+            "last_sync": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last)) if last else None,
             "unsynced_local_changes": self.pending,
             "last_error": self.last_error or None,
         }
 
-    # ---- inside the worker thread only ------------------------------------------------------------------------------
+    # ---- inside the worker thread only ----------------------------------------------------------------------------
 
     def _open(self) -> Collection:
         if self._col is None:
@@ -122,18 +156,33 @@ class AnkiStore:
         if not self.pending and time.monotonic() - self._last_sync < max_age:
             return SyncReport(ok=True, action="skipped", detail="synced recently")
         report = self._sync_now()
+        if report.login_lost:
+            raise LoginLost(report.detail)
         if required and not report.ok:
             raise SyncProblem(f"sync with AnkiWeb failed, nothing was changed: {report.detail}")
         return report
 
     def _sync_now(self) -> SyncReport:
-        try:
-            report = self._sync_once(retry_login=True)
-        except SyncProblem as e:
-            report = SyncReport(ok=False, action="failed", detail=str(e))
-        except Exception as e:  # network errors and the like come back as other backend errors
-            log.exception("sync failed")
-            report = SyncReport(ok=False, action="failed", detail=f"{type(e).__name__}: {e}")
+        # AnkiWeb lets one client sync an account at a time ("only one copy of Anki can sync..."), so a sync that
+        # meets the user's phone mid-sync, or a network blip, is tried again shortly. Login and full-upload problems
+        # are not.
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                report = self._sync_once()
+                break
+            except LoginLost as e:
+                report = SyncReport(ok=False, action="failed", detail=str(e), login_lost=True)
+                break
+            except Transient as e:
+                report = SyncReport(ok=False, action="failed", detail=str(e))
+            except SyncProblem as e:
+                report = SyncReport(ok=False, action="failed", detail=str(e))
+                break
+            except BackendError as e:  # network errors and the like
+                log.warning("sync failed for %s: %s", self.user, e)
+                report = SyncReport(ok=False, action="failed", detail=f"{type(e).__name__}: {e}")
+            if delay is not None:
+                time.sleep(delay)
         if report.ok:
             self._last_sync = time.monotonic()
             self._last_sync_wall = time.time()
@@ -143,17 +192,17 @@ class AnkiStore:
             self.last_error = report.detail
         return report
 
-    def _sync_once(self, *, retry_login: bool) -> SyncReport:
+    def _sync_once(self) -> SyncReport:
         col = self._open()
         auth = self._auth()
         try:
             out = col.sync_collection(auth, sync_media=False)
         except SyncError as e:
-            if e.kind == SyncErrorKind.AUTH and retry_login and self.s.ankiweb_password:
-                log.warning("sync key rejected; logging in again")
+            if e.kind == SyncErrorKind.AUTH:
+                log.warning("AnkiWeb rejected the sync key of %s", self.user)
                 self._auth_path.unlink(missing_ok=True)
-                return self._sync_once(retry_login=False)
-            raise SyncProblem(str(e)) from e
+                raise LoginLost("AnkiWeb no longer accepts the saved login (password changed?)") from e
+            raise Transient(str(e)) from e
 
         if out.new_endpoint:
             auth.endpoint = out.new_endpoint
@@ -165,19 +214,14 @@ class AnkiStore:
             return SyncReport(ok=True, action=action, server_message=message)
 
         if out.required in (Changes.FULL_DOWNLOAD, Changes.FULL_SYNC):
-            lost = (
-                " (unsynced local changes were discarded)" if self.pending and out.required == Changes.FULL_SYNC else ""
-            )
-            log.warning("full download from AnkiWeb (%s)%s", Changes.Name(out.required), lost)
+            discarded = self.pending and out.required == Changes.FULL_SYNC
+            lost = " (unsynced local changes were discarded)" if discarded else ""
+            log.warning("full download for %s (%s)%s", self.user, Changes.Name(out.required), lost)
             col.close_for_full_sync()
             col.full_upload_or_download(auth=auth, server_usn=None, upload=False)
             col.reopen(after_full_sync=True)
-            return SyncReport(
-                ok=True,
-                action="full download",
-                detail="replaced the local copy with AnkiWeb's" + lost,
-                server_message=message,
-            )
+            detail = "replaced the local copy with AnkiWeb's" + lost
+            return SyncReport(ok=True, action="full download", detail=detail, server_message=message)
 
         # FULL_UPLOAD: AnkiWeb is empty but this copy is not.
         raise SyncProblem(
@@ -186,23 +230,13 @@ class AnkiStore:
         )
 
     def _auth(self) -> SyncAuth:
-        if self._auth_path.exists():
-            saved = json.loads(self._auth_path.read_text())
-            if saved.get("username") == self.s.ankiweb_username:
-                return SyncAuth(hkey=saved["hkey"], endpoint=saved.get("endpoint") or self.s.sync_endpoint or None)
-        if not (self.s.ankiweb_username and self.s.ankiweb_password):
-            raise SyncProblem("no AnkiWeb login: set ANKIWEB_USERNAME and ANKIWEB_PASSWORD in .env")
-        try:
-            auth = self._open().sync_login(self.s.ankiweb_username, self.s.ankiweb_password, self.s.sync_endpoint)
-        except SyncError as e:
-            raise SyncProblem(f"AnkiWeb login failed: {e}") from e
-        if self.s.sync_endpoint and not auth.endpoint:
-            auth.endpoint = self.s.sync_endpoint
-        self._save_auth(auth)
-        return auth
+        if not self._auth_path.exists():
+            raise LoginLost("no AnkiWeb login saved")
+        saved = json.loads(self._auth_path.read_text())
+        return SyncAuth(hkey=saved["hkey"], endpoint=saved.get("endpoint") or self.s.sync_endpoint or None)
 
     def _save_auth(self, auth: SyncAuth) -> None:
-        data = {"username": self.s.ankiweb_username, "hkey": auth.hkey, "endpoint": auth.endpoint}
+        data = {"user": self.user, "hkey": auth.hkey, "endpoint": auth.endpoint}
         tmp = self._auth_path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:

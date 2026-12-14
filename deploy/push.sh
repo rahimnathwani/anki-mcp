@@ -7,7 +7,7 @@ set -euo pipefail
 cd "${0:A:h}/.."
 : "${ANKI_VPS:?set ANKI_VPS, e.g. hermitator or root@203.0.113.7}"
 [[ -f .env ]] || { echo "no .env: copy .env.example and fill it in"; exit 1; }
-for v in PUBLIC_URL LOGIN_PASSWORD ANKIWEB_USERNAME; do
+for v in PUBLIC_URL ALLOWED_USERS; do
   grep -q "^$v=.\+" .env || { echo "set $v in .env"; exit 1; }
 done
 domain=$(grep '^PUBLIC_URL=' .env | cut -d= -f2- | sed -E 's|^https?://||; s|/.*$||')
