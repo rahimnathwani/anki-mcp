@@ -14,6 +14,7 @@ domain=$(grep '^PUBLIC_URL=' .env | cut -d= -f2- | sed -E 's|^https?://||; s|/.*
 port=$(grep '^PORT=' .env | cut -d= -f2- || true); port=${port:-8840}
 APP=/srv/anki-mcp
 
+ssh "$ANKI_VPS" "mkdir -p $APP/app $APP/data"
 rsync -az --delete --exclude .git --exclude .venv --exclude '__pycache__' --exclude .pytest_cache \
   --exclude .ruff_cache --exclude '.env' --exclude /data ./ "$ANKI_VPS:$APP/app/"
 ssh "$ANKI_VPS" "umask 077 && cat > $APP/app/.env" < .env  # owner-only (macOS rsync has no --chmod)
