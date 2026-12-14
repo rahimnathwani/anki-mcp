@@ -1,0 +1,14 @@
+# Installed as /etc/caddy/conf.d/anki-mcp.caddy by deploy/push.sh (domain filled in from PUBLIC_URL in .env).
+__DOMAIN__ {
+	encode zstd gzip
+	# MCP streams responses: pass them on at once
+	reverse_proxy 127.0.0.1:__PORT__ {
+		flush_interval -1
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Robots-Tag noindex
+		-Server
+	}
+}

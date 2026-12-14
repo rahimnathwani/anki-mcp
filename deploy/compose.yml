@@ -1,0 +1,20 @@
+# Works with docker compose and podman compose. Host network, bound to 127.0.0.1: only the reverse proxy faces the
+# internet. Run from the repo root:
+#   docker compose -f deploy/compose.yml --env-file .env up -d --build
+
+name: anki-mcp
+
+services:
+  anki-mcp:
+    build:
+      context: ..
+    network_mode: host
+    restart: always  # on Podman, podman-restart.service brings "always" containers back after a reboot
+    env_file: ../.env
+    environment:
+      HOST: 127.0.0.1
+      PORT: ${PORT:-8840}
+      DATA_DIR: /data
+    volumes:
+      - ${ANKI_MCP_DATA:-/srv/anki-mcp/data}:/data  # collection.anki2, sync key, OAuth clients and tokens
+    stop_grace_period: 30s  # time for a last sync of unsynced changes on shutdown

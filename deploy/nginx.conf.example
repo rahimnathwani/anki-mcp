@@ -1,0 +1,17 @@
+# For an nginx host instead of Caddy: a server block in front of 127.0.0.1:8840. Certificates as your other sites.
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name anki.example.com;
+    # ssl_certificate / ssl_certificate_key as for your other sites
+
+    location / {
+        proxy_pass http://127.0.0.1:8840;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;          # MCP streams responses
+        proxy_read_timeout 300s;
+    }
+}

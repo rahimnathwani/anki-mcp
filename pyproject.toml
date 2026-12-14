@@ -1,0 +1,36 @@
+[project]
+name = "anki-mcp"
+version = "0.1.0"
+description = "Remote MCP server for an Anki collection that syncs with AnkiWeb"
+readme = "README.md"
+authors = [
+    { name = "Rahim Nathwani", email = "rahim@encona.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "anki==26.11",
+    "fastmcp>=4.2.9,<5",
+]
+
+[project.scripts]
+anki-mcp = "anki_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
