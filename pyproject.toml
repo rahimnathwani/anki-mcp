@@ -1,8 +1,11 @@
 [project]
 name = "anki-mcp"
 version = "0.1.0"
-description = "Remote MCP server for an Anki collection that syncs with AnkiWeb"
+description = "Remote MCP server for Anki that syncs with AnkiWeb: use your flashcards from claude.ai without Anki running"
 readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+keywords = ["anki", "mcp", "claude", "flashcards", "spaced-repetition"]
 authors = [
     { name = "Rahim Nathwani", email = "rahim@encona.com" }
 ]
@@ -11,6 +14,9 @@ dependencies = [
     "anki==26.11",
     "fastmcp>=4.2.9,<5",
 ]
+
+[project.urls]
+Repository = "https://github.com/rahimnathwani/anki-mcp"
 
 [project.scripts]
 anki-mcp = "anki_mcp.server:main"

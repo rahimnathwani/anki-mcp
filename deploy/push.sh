@@ -1,11 +1,11 @@
 #!/bin/zsh
 # Deploy from this Mac: copy the repo and .env to the server, install the Caddy site if the host uses conf.d, then
 # build and (re)start the container there.
-#   ANKI_VPS=hermitator deploy/push.sh
+#   ANKI_VPS=root@your-server deploy/push.sh
 # Uses podman compose when the server has Podman, docker compose otherwise.
 set -euo pipefail
 cd "${0:A:h}/.."
-: "${ANKI_VPS:?set ANKI_VPS, e.g. hermitator or root@203.0.113.7}"
+: "${ANKI_VPS:?set ANKI_VPS, e.g. root@203.0.113.7 or an ssh alias}"
 [[ -f .env ]] || { echo "no .env: copy .env.example and fill it in"; exit 1; }
 for v in PUBLIC_URL ALLOWED_USERS; do
   grep -q "^$v=.\+" .env || { echo "set $v in .env"; exit 1; }
