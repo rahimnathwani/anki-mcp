@@ -17,10 +17,15 @@ from .tools import register
 from .users import Users
 
 INSTRUCTIONS = """Reads and changes the signed-in user's Anki collection, which syncs with AnkiWeb (and so with their
-phone and desktop) before and after every change. Field contents are HTML. Check list_note_types before adding notes,
-and list_decks for deck names. Use Anki search syntax in search_notes. To quiz the user: get_due_cards, show the
-question, wait for their answer, show_answer, then answer_card with the rating they choose (or you judge, if they ask
-you to). Ask before delete_notes or forget_cards."""
+phone and desktop) around every change. Field contents are HTML.
+- Adding: check list_note_types for field names and list_decks for deck names first.
+- Finding: search_notes takes Anki search syntax and returns short previews; get_notes gives full fields and cards.
+- Quizzing: get_due_cards (question only), show the question, wait for the user's answer, show_answer, then
+  answer_card with the rating they choose (or you judge, if they ask you to). answer_card returns the next card, so
+  carry on from it until next is null.
+- Media: images and audio are not synced here, so <img> and [sound:...] in fields name files you cannot open. Describe
+  them by file name; don't add notes that rely on new media.
+- Ask the user before delete_notes or forget_cards."""
 
 
 def build(settings: Settings) -> tuple[FastMCP, Users, AnkiWebOAuthProvider]:

@@ -35,6 +35,8 @@ QUEUES = {
 }
 RATINGS = {"again": CardAnswer.AGAIN, "hard": CardAnswer.HARD, "good": CardAnswer.GOOD, "easy": CardAnswer.EASY}
 STYLE = re.compile(r"<style\b.*?</style>", re.DOTALL | re.IGNORECASE)
+TAG = re.compile(r"<[^>]+>")
+PREVIEW_CHARS = 80
 
 
 class NewNote(BaseModel):
@@ -97,9 +99,52 @@ def _note_info(col: Collection, note: Note, *, with_cards: bool = True) -> dict[
     return info
 
 
+def _preview(html: str) -> str:
+    text = " ".join(TAG.sub(" ", STYLE.sub("", html)).replace("&nbsp;", " ").split())
+    return text if len(text) <= PREVIEW_CHARS else text[: PREVIEW_CHARS - 1] + "…"
+
+
+def _note_preview(col: Collection, note: Note) -> dict[str, Any]:
+    return {
+        "note_id": note.id,
+        "note_type": note.note_type()["name"],
+        "preview": _preview(note.fields[0]),
+        "tags": note.tags,
+    }
+
+
 def _render(card: Card, *, answer: bool) -> str:
     html = card.answer() if answer else card.question()
     return STYLE.sub("", html).strip()
+
+
+def _due_cards(col: Collection, deck: str | None, limit: int, *, include_answer: bool) -> dict[str, Any]:
+    """The next cards Anki would show for a deck (all decks when None), leaving the selected deck as it was."""
+    before = col.decks.get_current_id()
+    if deck:
+        col.decks.select(_deck_id(col, deck))
+    try:
+        queued = col.sched.get_queued_cards(fetch_limit=limit)
+        cards = []
+        for qc in queued.cards:
+            card = col.get_card(qc.card.id)
+            labels = col.sched.describe_next_states(qc.states)
+            item = {
+                "card_id": card.id,
+                "note_id": card.nid,
+                "deck": col.decks.name(card.current_deck_id()),
+                "state": QUEUES.get(card.queue, str(card.queue)),
+                "question": _render(card, answer=False),
+                "next_intervals": dict(zip(RATINGS, labels)),
+            }
+            if include_answer:
+                item["answer"] = _render(card, answer=True)
+            cards.append(item)
+        remaining = {"new": queued.new_count, "learning": queued.learning_count, "review": queued.review_count}
+        return {"remaining": remaining, "cards": cards}
+    finally:
+        if deck and col.decks.get_current_id() != before:
+            col.decks.select(before)
 
 
 def _cards_of_notes(col: Collection, note_ids: list[int]) -> list[int]:
@@ -240,22 +285,21 @@ def register(mcp: FastMCP, users: Users) -> None:
         ] = "",
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
         offset: Annotated[int, Field(ge=0)] = 0,
-        include_cards: bool = False,
+        detail: Annotated[
+            bool, Field(description="Return every field's full HTML and each card's state, not just a preview")
+        ] = False,
     ) -> dict:
-        """Find notes with Anki's search syntax. Returns fields (HTML), tags and, optionally, each card's deck and
-        scheduling state."""
+        """Find notes with Anki's search syntax. Returns each note's id, type, tags and a short plain-text preview of
+        its first field; get_notes (or detail=true) gives the full fields and cards."""
 
         def fn(col: Collection) -> dict:
             try:
                 ids = list(col.find_notes(query))
             except Exception as e:
                 raise ToolError(f"bad search: {e}") from e
-            page = ids[offset : offset + limit]
-            return {
-                "total": len(ids),
-                "offset": offset,
-                "notes": [_note_info(col, col.get_note(n), with_cards=include_cards) for n in page],
-            }
+            page = [col.get_note(n) for n in ids[offset : offset + limit]]
+            notes = [_note_info(col, n) if detail else _note_preview(col, n) for n in page]
+            return {"total": len(ids), "offset": offset, "notes": notes}
 
         return await read(fn)
 
@@ -302,42 +346,10 @@ def register(mcp: FastMCP, users: Users) -> None:
         ] = False,
     ) -> dict:
         """The next cards to study, in Anki's own order and within the deck's daily limits, rendered as HTML. For
-        quizzing: show the question, let the user answer, then call answer_card with how it went."""
+        quizzing: show the question, let the user answer, then call answer_card with how it went (it returns the next
+        card, so this is only needed to start)."""
 
-        def fn(col: Collection) -> dict:
-            before = col.decks.get_current_id()
-            if deck:
-                col.decks.select(_deck_id(col, deck))
-            try:
-                queued = col.sched.get_queued_cards(fetch_limit=limit)
-                cards = []
-                for qc in queued.cards:
-                    card = col.get_card(qc.card.id)
-                    labels = col.sched.describe_next_states(qc.states)
-                    item = {
-                        "card_id": card.id,
-                        "note_id": card.nid,
-                        "deck": col.decks.name(card.current_deck_id()),
-                        "state": QUEUES.get(card.queue, str(card.queue)),
-                        "question": _render(card, answer=False),
-                        "next_intervals": dict(zip(RATINGS, labels)),
-                    }
-                    if include_answer:
-                        item["answer"] = _render(card, answer=True)
-                    cards.append(item)
-                return {
-                    "remaining": {
-                        "new": queued.new_count,
-                        "learning": queued.learning_count,
-                        "review": queued.review_count,
-                    },
-                    "cards": cards,
-                }
-            finally:
-                if deck and col.decks.get_current_id() != before:
-                    col.decks.select(before)
-
-        return await read(fn)
+        return await read(lambda col: _due_cards(col, deck, limit, include_answer=include_answer))
 
     @mcp.tool(annotations=READ)
     async def show_answer(card_id: int) -> dict:
@@ -354,8 +366,15 @@ def register(mcp: FastMCP, users: Users) -> None:
         card_id: int,
         rating: Literal["again", "hard", "good", "easy"],
         seconds_taken: Annotated[float, Field(ge=0, le=600, description="Time the user spent, for Anki's stats")] = 10,
+        deck: Annotated[
+            str | None,
+            Field(
+                description="Deck to take the next card from, as given to get_due_cards. Defaults to this card's deck."
+            ),
+        ] = None,
     ) -> dict:
-        """Record a review, exactly as pressing that button in Anki would, and schedule the card's next review."""
+        """Record a review, exactly as pressing that button in Anki would, and schedule the card's next review.
+        Also returns the next card due in the deck (question only), or next=null when the deck is done for today."""
 
         def fn(col: Collection) -> dict:
             card = col.get_card(card_id)
@@ -365,7 +384,14 @@ def register(mcp: FastMCP, users: Users) -> None:
             states = col._backend.get_scheduling_states(card_id)
             col.sched.answer_card(col.sched.build_answer(card=card, states=states, rating=RATINGS[rating]))
             card.load()
-            return {"card_id": card_id, "rated": rating, "card": _card_info(col, card)}
+            upcoming = _due_cards(col, deck or col.decks.name(card.current_deck_id()), 1, include_answer=False)
+            return {
+                "card_id": card_id,
+                "rated": rating,
+                "card": _card_info(col, card),
+                "next": upcoming["cards"][0] if upcoming["cards"] else None,
+                "remaining": upcoming["remaining"],
+            }
 
         return await write(fn)
 

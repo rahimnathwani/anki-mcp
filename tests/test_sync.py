@@ -60,8 +60,22 @@ async def test_phone_changes_show_up_and_edits_merge(settings, phone):
         phone.sync()
 
         assert phone.col.get_note(nid)["Back"] == "cat (claude edit)"
-        got = await call(alice, "search_notes", query="front:hola")
+        got = await call(alice, "search_notes", query="front:hola", detail=True)
         assert got["notes"][0]["fields"]["Back"] == "hello (phone edit)"
+
+
+async def test_search_gives_previews(settings, phone):
+    long = "<b>un</b>&nbsp;" + "muy " * 40 + "largo"
+    phone.add("Spanish", long, "a very long one")
+    phone.sync()
+    async with as_alice(settings) as alice:
+        found = await call(alice, "search_notes", query="back:*long*")
+        note = found["notes"][0]
+        assert "fields" not in note and "cards" not in note
+        assert note["preview"].startswith("un muy muy")
+        assert len(note["preview"]) == 80 and note["preview"].endswith("…")
+        full = await call(alice, "get_notes", note_ids=[note["note_id"]])
+        assert full["notes"][0]["fields"]["Front"] == long
 
 
 async def test_review_is_recorded(settings, phone):
@@ -71,8 +85,10 @@ async def test_review_is_recorded(settings, phone):
         assert "answer" not in card
         assert set(card["next_intervals"]) == {"again", "hard", "good", "easy"}
 
-        out = await call(alice, "answer_card", card_id=card["card_id"], rating="good")
+        out = await call(alice, "answer_card", card_id=card["card_id"], rating="good", deck="Spanish")
         assert out["card"]["state"] in ("learning", "review")
+        nxt = out["next"]
+        assert nxt["card_id"] != card["card_id"] and "question" in nxt and "answer" not in nxt
         assert out["synced"] is True, out
         required = phone.sync()
         n = phone.col.db.scalar("select count() from revlog where cid = ?", card["card_id"])

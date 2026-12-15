@@ -32,9 +32,9 @@ graph TB
 
 | Group | Tools |
 |---|---|
-| **Browse** | `list_decks`, `list_note_types`, `list_tags`, `search_notes` (Anki search syntax), `get_notes`, `collection_stats` |
+| **Browse** | `list_decks`, `list_note_types`, `list_tags`, `search_notes` (Anki search syntax, short previews), `get_notes` (full fields), `collection_stats` |
 | **Edit** | `add_notes` (batch, skips duplicates), `update_notes`, `change_tags`, `create_deck`, `rename_deck`, `move_notes` |
-| **Study** | `get_due_cards`, `show_answer`, `answer_card` (a real review: goes into Anki's history and scheduling) |
+| **Study** | `get_due_cards`, `show_answer`, `answer_card` (a real review: goes into Anki's history and scheduling; returns the next card) |
 | **Schedule** | `set_suspended`, `set_due_date`, `forget_cards` (needs `confirm`) |
 | **Delete** | `delete_notes` (needs `confirm`) |
 | **Sync** | `sync` (forces one, shows status) |
